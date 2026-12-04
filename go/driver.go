@@ -32,6 +32,7 @@ import (
 
 	"github.com/adbc-drivers/driverbase-go/driverbase"
 	"github.com/apache/arrow-adbc/go/adbc"
+	"github.com/apache/arrow-go/v18/arrow/flight/flightsql"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/snowflakedb/gosnowflake/v2"
 )
@@ -333,9 +334,11 @@ type driverImpl struct {
 // NewDriver creates a new Snowflake driver using the given Arrow allocator.
 func NewDriver(alloc memory.Allocator) Driver {
 	info := driverbase.DefaultDriverInfo("Snowflake")
-	if err := info.RegisterInfoCode(adbc.InfoDriverName, "ADBC Driver Foundry Driver for Snowflake"); err != nil {
-		panic(err)
-	}
+	info.MustRegister(map[adbc.InfoCode]any{
+		adbc.InfoDriverName:                         "ADBC Driver Foundry Driver for Snowflake",
+		adbc.InfoCode(flightsql.SqlInfoCatalogTerm): "database",
+		adbc.InfoCode(flightsql.SqlInfoSchemaTerm):  "schema",
+	})
 	return &driverImpl{DriverImplBase: driverbase.NewDriverImplBase(info, alloc)}
 }
 

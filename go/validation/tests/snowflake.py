@@ -48,6 +48,10 @@ class SnowflakeQuirks(model.DriverQuirks):
         secondary_schema=model.FromEnv("SNOWFLAKE_SCHEMA_SECONDARY"),
         secondary_catalog=model.FromEnv("SNOWFLAKE_DATABASE_SECONDARY"),
         secondary_catalog_schema=model.FromEnv("SNOWFLAKE_DATABASE_SECONDARY_SCHEMA"),
+        supported_info_fields={
+            "sql_catalog_term": "database",
+            "sql_schema_term": "schema",
+        },
         supported_xdbc_fields=[],
     )
     setup = model.DriverSetup(
