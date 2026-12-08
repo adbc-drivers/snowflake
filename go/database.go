@@ -87,6 +87,7 @@ var (
 
 type databaseImpl struct {
 	driverbase.DatabaseImplBase
+
 	cfg *gosnowflake.Config
 
 	useHighPrecision      bool
