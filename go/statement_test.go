@@ -31,6 +31,7 @@ import (
 // arriving with a registered extension type (e.g. produced in-process by Go).
 type geoArrowType struct {
 	arrow.ExtensionBase
+
 	name string
 	meta string
 }

@@ -68,6 +68,7 @@ const (
 
 type statement struct {
 	driverbase.StatementImplBase
+
 	cnxn                  *connectionImpl
 	alloc                 memory.Allocator
 	queueSize             int
