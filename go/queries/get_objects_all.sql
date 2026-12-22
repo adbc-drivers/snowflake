@@ -26,7 +26,7 @@ WITH show_columns AS (
         "schema_name" table_schema,
         "table_name" table_name,
         "column_name" column_name,
-        TRY_PARSE_JSON("data_type"):"byteLength"::int AS byte_length
+        TRY_PARSE_JSON("data_type") AS type_info
     FROM TABLE(RESULT_SCAN(:SHOW_COLUMNS_QUERY_ID))
     WHERE "database_name" ILIKE :CATALOG ESCAPE '!' AND "schema_name" ILIKE :DB_SCHEMA ESCAPE '!' AND "table_name" ILIKE :TABLE ESCAPE '!' AND "column_name" ILIKE :COLUMN ESCAPE '!'
 ),
@@ -36,17 +36,23 @@ columns AS (
         c.table_schema,
         c.table_name,
         ARRAY_AGG({
-        	'column_name': c.column_name,
-        	'ordinal_position': ordinal_position,
-        	'remarks': comment,
-        	'xdbc_type_name': data_type,
-        	'xdbc_is_nullable': is_nullable,
-        	'xdbc_nullable': is_nullable::boolean::int,
-        	'xdbc_column_size': coalesce(character_maximum_length, numeric_precision, IFF(data_type = 'BINARY', sc.byte_length, NULL)),
-        	'xdbc_char_octet_length': character_octet_length,
-        	'xdbc_decimal_digits': numeric_scale,
-        	'xdbc_num_prec_radix': numeric_precision_radix,
-        	'xdbc_datetime_sub': datetime_precision
+            'column_name': c.column_name,
+            'ordinal_position': c.ordinal_position,
+            'remarks': c.comment,
+            'xdbc_type_name': c.data_type,
+            'xdbc_is_nullable': c.is_nullable,
+            'xdbc_nullable': c.is_nullable::boolean::int,
+            'xdbc_column_def': c.column_default,
+            'xdbc_is_autoincrement': c.is_identity = 'YES',
+            'xdbc_is_generatedcolumn': c.kind IN ('VIRTUAL_COLUMN', 'VIRTUAL_COLUMN_MATERIALIZED'),
+            'xdbc_column_size': CASE c.data_type
+                WHEN 'BINARY' THEN sc.type_info:"byteLength"::int
+                WHEN 'VECTOR' THEN sc.type_info:"dimension"::int
+                ELSE COALESCE(c.character_maximum_length, c.numeric_precision)
+            END,
+            'xdbc_char_octet_length': IFF(c.data_type = 'BINARY', sc.type_info:"byteLength"::int, c.character_octet_length),
+            'xdbc_decimal_digits': COALESCE(c.numeric_scale, c.datetime_precision),
+            'xdbc_num_prec_radix': c.numeric_precision_radix
         }) WITHIN GROUP (ORDER BY ordinal_position) table_columns,
     FROM information_schema.columns c
     LEFT JOIN show_columns sc

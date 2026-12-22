@@ -40,6 +40,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/extensions"
+	"github.com/apache/arrow-go/v18/arrow/flight/gen/flight"
 	"github.com/snowflakedb/gosnowflake/v2"
 	"golang.org/x/sync/errgroup"
 )
@@ -272,14 +273,10 @@ func scopeIdentifier(ident *string) (string, bool) {
 // query. SHOW COLUMNS cannot be filtered by table, so an IN ACCOUNT scope scans
 // every column in the account (80+ seconds on large accounts).
 //
-// The result feeds get_objects_all.sql ONLY as a best-effort source for BINARY
-// xdbc_column_size enrichment; the authoritative column list comes from
-// information_schema.columns filtered by ILIKE, so a narrower scope here can
-// never drop columns or alter non-BINARY metadata. The sole consequence of
-// treating '_' as a literal (see scopeIdentifier) is that a BINARY column
-// reached only through '_'-as-wildcard matches, or through a case-insensitive
-// pattern that differs from the stored identifier, may report a NULL
-// xdbc_column_size, matching the behavior before this enrichment was added.
+// information_schema.columns supplies the authoritative column list. SHOW
+// COLUMNS adds binary lengths and vector dimensions. Treating '_' as a literal
+// can leave those sizes null for wildcard or case-insensitive matches, but it
+// cannot remove a column from the result.
 func showColumnsScope(catalog, dbSchema, tableName *string, matchExactly bool) string {
 	if matchExactly {
 		if catalog == nil || *catalog == "" {
@@ -521,17 +518,10 @@ func (c *connectionImpl) GetObjects(ctx context.Context, depth adbc.ObjectDepth,
 				return
 			}
 
-			// A few columns need additional processing outside of Snowflake
-			for i, sch := range getObjectsCatalog.CatalogDbSchemas {
-				for j, tab := range sch.DbSchemaTables {
-					for k, col := range tab.TableColumns {
-						field := c.toArrowField(col)
-						xdbcDataType := driverbase.ToXdbcDataType(field.Type)
-
-						if field.Type != nil {
-							getObjectsCatalog.CatalogDbSchemas[i].DbSchemaTables[j].TableColumns[k].XdbcDataType = new(int16(field.Type.ID()))
-						}
-						getObjectsCatalog.CatalogDbSchemas[i].DbSchemaTables[j].TableColumns[k].XdbcSqlDataType = new(int16(xdbcDataType))
+			for _, sch := range getObjectsCatalog.CatalogDbSchemas {
+				for _, tab := range sch.DbSchemaTables {
+					for i := range tab.TableColumns {
+						setColumnTypeMetadata(&tab.TableColumns[i])
 					}
 				}
 			}
@@ -612,102 +602,88 @@ func (c *connectionImpl) SetAutocommit(ctx context.Context, enabled bool) error 
 	return err
 }
 
-var loc = time.Now().Location()
+// Provisional Flight SQL codes from https://github.com/apache/arrow/pull/56274.
+// Use the generated constants once they are available in Arrow Go.
+const (
+	xdbcBoolean flight.XdbcDataType = 16
+	xdbcArray   flight.XdbcDataType = 50
+	xdbcJSON    flight.XdbcDataType = 2016
+	xdbcMap     flight.XdbcDataType = -16384
+	xdbcUUID    flight.XdbcDataType = -11
+)
 
-func (c *connectionImpl) toArrowField(columnInfo driverbase.ColumnInfo) arrow.Field {
-	field := arrow.Field{Name: columnInfo.ColumnName, Nullable: driverbase.ValueOrZero(columnInfo.XdbcNullable) != 0}
-
-	switch driverbase.ValueOrZero(columnInfo.XdbcTypeName) {
-	case "ARRAY":
-		field.Type = arrow.BinaryTypes.String
-		field.Metadata = arrow.MetadataFrom(map[string]string{
-			"ARROW:extension:name": "arrow.json",
-		})
-	case "NUMBER":
-		if c.useHighPrecision {
-			field.Type = &arrow.Decimal128Type{
-				Precision: int32(driverbase.ValueOrZero(columnInfo.XdbcColumnSize)),
-				Scale:     int32(driverbase.ValueOrZero(columnInfo.XdbcDecimalDigits)),
-			}
-		} else {
-			if driverbase.ValueOrZero(columnInfo.XdbcDecimalDigits) == 0 {
-				field.Type = arrow.PrimitiveTypes.Int64
-			} else {
-				field.Type = arrow.PrimitiveTypes.Float64
-			}
+// setColumnTypeMetadata uses Snowflake's result type IDs for xdbc_data_type
+// and Flight SQL types for xdbc_sql_data_type (apache/arrow#56279). Neither
+// depends on the Arrow representation chosen for a particular connection.
+// https://docs.snowflake.com/en/developer-guide/python-connector/python-connector-api#type-codes
+func setColumnTypeMetadata(col *driverbase.ColumnInfo) {
+	setType := func(id int16, sqlType flight.XdbcDataType) {
+		col.XdbcDataType = &id
+		col.XdbcSqlDataType = new(int16(sqlType))
+	}
+	datetime := func(id int16, sub flight.XdbcDatetimeSubcode, width int32) {
+		setType(id, flight.XdbcDataType_XDBC_DATETIME)
+		col.XdbcDatetimeSub = new(int16(sub))
+		// Snowflake SQLColumns uses the same base width for all timestamps.
+		// Include the decimal point only when fractional seconds are present.
+		if digits := col.XdbcDecimalDigits; digits != nil && *digits > 0 {
+			width += 1 + int32(*digits)
 		}
-	case "FLOAT":
-		fallthrough
-	case "DOUBLE":
-		field.Type = arrow.PrimitiveTypes.Float64
-	case "TEXT":
-		field.Type = arrow.BinaryTypes.String
-	case "UUID":
-		field.Type = extensions.NewUUIDType()
-	case "BINARY":
-		field.Type = arrow.BinaryTypes.Binary
-	case "BOOLEAN":
-		field.Type = arrow.FixedWidthTypes.Boolean
-	case "VARIANT":
-		fallthrough
-	case "OBJECT":
-		// snowflake will return each value as a string
-		field.Type = arrow.BinaryTypes.String
-	case "DATE":
-		field.Type = arrow.FixedWidthTypes.Date32
-	case "TIME":
-		field.Type = arrow.FixedWidthTypes.Time64ns
-	case "DATETIME":
-		fallthrough
-	case "TIMESTAMP", "TIMESTAMP_NTZ":
-		if c.maxTimestampPrecision == Microseconds {
-			field.Type = &arrow.TimestampType{Unit: arrow.Microsecond}
-		} else {
-			field.Type = &arrow.TimestampType{Unit: arrow.Nanosecond}
-		}
-	case "TIMESTAMP_LTZ":
-		if c.maxTimestampPrecision == Microseconds {
-			field.Type = &arrow.TimestampType{Unit: arrow.Microsecond, TimeZone: loc.String()}
-		} else {
-			field.Type = &arrow.TimestampType{Unit: arrow.Nanosecond, TimeZone: loc.String()}
-		}
-	case "TIMESTAMP_TZ":
-		if c.maxTimestampPrecision == Microseconds {
-			field.Type = arrow.FixedWidthTypes.Timestamp_us
-		} else {
-			field.Type = arrow.FixedWidthTypes.Timestamp_ns
-		}
-	case "GEOGRAPHY":
-		if c.geographyOutputFormat == "GEOJSON" {
-			field.Type = arrow.BinaryTypes.String
-		} else {
-			// With GEOGRAPHY_OUTPUT_FORMAT=EWKB, data arrives as binary WKB.
-			// GEOGRAPHY is always WGS84 (SRID 4326).
-			field.Type = arrow.BinaryTypes.Binary
-			field.Metadata = arrow.MetadataFrom(map[string]string{
-				"ARROW:extension:name":     "geoarrow.wkb",
-				"ARROW:extension:metadata": geographyGeoArrowJson,
-			})
-		}
-	case "GEOMETRY":
-		if c.geometryOutputFormat == "GEOJSON" {
-			field.Type = arrow.BinaryTypes.String
-		} else {
-			// With GEOMETRY_OUTPUT_FORMAT=EWKB, data arrives as binary WKB.
-			field.Type = arrow.BinaryTypes.Binary
-			field.Metadata = arrow.MetadataFrom(map[string]string{
-				"ARROW:extension:name": "geoarrow.wkb",
-			})
-		}
-	case "VECTOR":
-		// despite the fact that Snowflake *does* support returning data
-		// for VECTOR typed columns as Arrow FixedSizeLists, there's no way
-		// currently to retrieve enough metadata to construct the proper type
-		// for it
+		col.XdbcColumnSize = &width
 	}
 
-	return field
+	// INFORMATION_SCHEMA.COLUMNS reports canonical names, e.g. NUMBER
+	// for INT and DECIMAL, and TEXT for both CHAR and VARCHAR.
+	switch driverbase.ValueOrZero(col.XdbcTypeName) {
+	case "NUMBER":
+		setType(0, flight.XdbcDataType_XDBC_DECIMAL) // FIXED
+	case "FLOAT", "DOUBLE":
+		setType(1, flight.XdbcDataType_XDBC_DOUBLE) // REAL
+		col.XdbcColumnSize = new(int32(53))
+		col.XdbcNumPrecRadix = new(int16(2))
+	case "TEXT":
+		setType(2, flight.XdbcDataType_XDBC_VARCHAR)
+	case "DATE":
+		datetime(3, flight.XdbcDatetimeSubcode_XDBC_SUBCODE_DATE, 10)
+	case "TIMESTAMP":
+		datetime(4, flight.XdbcDatetimeSubcode_XDBC_SUBCODE_TIMESTAMP, 19)
+	case "VARIANT":
+		setType(5, xdbcJSON)
+	case "TIMESTAMP_LTZ":
+		datetime(6, flight.XdbcDatetimeSubcode_XDBC_SUBCODE_TIMESTAMP_WITH_TIMEZONE, 19)
+	case "TIMESTAMP_TZ":
+		datetime(7, flight.XdbcDatetimeSubcode_XDBC_SUBCODE_TIMESTAMP_WITH_TIMEZONE, 19)
+	case "TIMESTAMP_NTZ", "DATETIME":
+		datetime(8, flight.XdbcDatetimeSubcode_XDBC_SUBCODE_TIMESTAMP, 19)
+	case "OBJECT":
+		setType(9, xdbcMap)
+	case "ARRAY":
+		setType(10, xdbcArray)
+	case "BINARY":
+		setType(11, flight.XdbcDataType_XDBC_BINARY)
+	case "TIME":
+		datetime(12, flight.XdbcDatetimeSubcode_XDBC_SUBCODE_TIME, 8)
+	case "BOOLEAN":
+		setType(13, xdbcBoolean)
+		col.XdbcColumnSize = new(int32(1)) // Snowflake ODBC SQLColumns reports a size of 1.
+	case "GEOGRAPHY":
+		// Snowflake JDBC reports both spatial types as VARCHAR by default.
+		setType(14, flight.XdbcDataType_XDBC_VARCHAR)
+	case "GEOMETRY":
+		setType(15, flight.XdbcDataType_XDBC_VARCHAR)
+	case "VECTOR":
+		setType(16, xdbcArray)
+	case "MAP":
+		setType(17, xdbcMap)
+	case "UUID":
+		col.XdbcSqlDataType = new(int16(xdbcUUID))
+	default:
+		// Zero is FIXED, so leave undocumented native IDs null.
+		col.XdbcSqlDataType = new(int16(flight.XdbcDataType_XDBC_UNKNOWN_TYPE))
+	}
 }
+
+var loc = time.Now().Location()
 
 func descToField(name, typ, isnull, primary string, comment sql.NullString, useHighPrecision bool, maxTimestampPrecision MaxTimestampPrecision, geographyOutputFormat, geometryOutputFormat string) (field arrow.Field, err error) {
 	field.Name = name
