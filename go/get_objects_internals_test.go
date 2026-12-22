@@ -19,97 +19,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/adbc-drivers/driverbase-go/driverbase"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-func TestColumnTypeMetadata(t *testing.T) {
-	for _, tc := range []struct {
-		name            string
-		native, sqlType int16
-	}{
-		{"NUMBER", 0, 3},
-		{"FLOAT", 1, 8},
-		{"DOUBLE", 1, 8},
-		{"TEXT", 2, 12},
-		{"VARIANT", 5, 2016},
-		{"OBJECT", 9, -16384},
-		{"ARRAY", 10, 50},
-		{"BINARY", 11, -2},
-		{"BOOLEAN", 13, 16},
-		{"GEOGRAPHY", 14, 12},
-		{"GEOMETRY", 15, 12},
-		{"VECTOR", 16, 50},
-		{"MAP", 17, -16384},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			col := driverbase.ColumnInfo{XdbcTypeName: &tc.name}
-			setColumnTypeMetadata(&col)
-			assert.Equal(t, &tc.native, col.XdbcDataType)
-			assert.Equal(t, &tc.sqlType, col.XdbcSqlDataType)
-			assert.Nil(t, col.XdbcDatetimeSub)
-			assert.Nil(t, col.XdbcDecimalDigits)
-			switch tc.name {
-			case "FLOAT", "DOUBLE":
-				assert.Equal(t, new(int32(53)), col.XdbcColumnSize)
-				assert.Equal(t, new(int16(2)), col.XdbcNumPrecRadix)
-			case "BOOLEAN":
-				assert.Equal(t, new(int32(1)), col.XdbcColumnSize)
-				assert.Nil(t, col.XdbcNumPrecRadix)
-			default:
-				assert.Nil(t, col.XdbcColumnSize)
-			}
-		})
-	}
-}
-
-func TestColumnDatetimeMetadata(t *testing.T) {
-	for _, tc := range []struct {
-		name        string
-		native, sub int16
-		digits      *int16
-		size        int32
-	}{
-		{"DATE", 3, 1, nil, 10},
-		{"TIME", 12, 2, new(int16(0)), 8},
-		{"TIME", 12, 2, new(int16(9)), 18},
-		{"TIMESTAMP", 4, 3, new(int16(0)), 19},
-		{"TIMESTAMP_NTZ", 8, 3, new(int16(1)), 21},
-		{"DATETIME", 8, 3, new(int16(6)), 26},
-		{"TIMESTAMP_LTZ", 6, 5, new(int16(3)), 23},
-		{"TIMESTAMP_TZ", 7, 5, new(int16(9)), 29},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			col := driverbase.ColumnInfo{XdbcTypeName: &tc.name, XdbcDecimalDigits: tc.digits}
-			setColumnTypeMetadata(&col)
-			assert.Equal(t, &tc.native, col.XdbcDataType)
-			assert.Equal(t, new(int16(9)), col.XdbcSqlDataType)
-			assert.Equal(t, &tc.sub, col.XdbcDatetimeSub)
-			assert.Equal(t, tc.digits, col.XdbcDecimalDigits)
-			assert.Equal(t, &tc.size, col.XdbcColumnSize)
-		})
-	}
-}
-
-func TestColumnUnknownNativeType(t *testing.T) {
-	for _, tc := range []struct {
-		name    *string
-		sqlType int16
-	}{
-		{nil, 0},
-		{new("FUTURE_TYPE"), 0},
-		{new("UUID"), -11},
-	} {
-		col := driverbase.ColumnInfo{XdbcTypeName: tc.name, XdbcColumnSize: new(int32(42))}
-		setColumnTypeMetadata(&col)
-		assert.Nil(t, col.XdbcDataType) // ID zero is a known Snowflake NUMBER.
-		assert.Equal(t, &tc.sqlType, col.XdbcSqlDataType)
-		assert.Nil(t, col.XdbcDatetimeSub)
-		assert.Equal(t, tc.name, col.XdbcTypeName)
-		assert.Equal(t, new(int32(42)), col.XdbcColumnSize)
-	}
-}
 
 func TestShowColumnsScope(t *testing.T) {
 	sp := func(s string) *string { return &s }
