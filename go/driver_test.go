@@ -1521,7 +1521,7 @@ func (suite *SnowflakeTests) TestGetObjectsColumnMetadata() {
 		{"DECIMAL(12,0)", "NUMBER", 0, 12, 3, 0, -1, 10, -1},
 		{"INT", "NUMBER", 0, 38, 3, 0, -1, 10, -1},
 		{"INT AS (c3 + 1)", "NUMBER", 0, 38, 3, 0, -1, 10, -1},
-		{"FLOAT", "FLOAT", 1, 53, 8, -1, -1, 2, -1},
+		{"FLOAT", "FLOAT", 1, 15, 8, -1, -1, 10, -1},
 		{"VARCHAR(23) NOT NULL", "TEXT", 2, 23, 12, -1, -1, -1, 92},
 		{"CHAR(6)", "TEXT", 2, 6, 12, -1, -1, -1, 24},
 		{"BINARY(17)", "BINARY", 11, 17, -2, -1, -1, -1, 17},

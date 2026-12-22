@@ -639,8 +639,9 @@ func setColumnTypeMetadata(col *driverbase.ColumnInfo) {
 		setType(0, flight.XdbcDataType_XDBC_DECIMAL) // FIXED
 	case "FLOAT", "DOUBLE":
 		setType(1, flight.XdbcDataType_XDBC_DOUBLE) // REAL
-		col.XdbcColumnSize = new(int32(53))
-		col.XdbcNumPrecRadix = new(int16(2))
+		// Snowflake ODBC SQLColumns reports FLOAT precision in decimal digits.
+		col.XdbcColumnSize = new(int32(15))
+		col.XdbcNumPrecRadix = new(int16(10))
 	case "TEXT":
 		setType(2, flight.XdbcDataType_XDBC_VARCHAR)
 	case "DATE":
