@@ -605,11 +605,12 @@ func (c *connectionImpl) SetAutocommit(ctx context.Context, enabled bool) error 
 // Provisional Flight SQL codes from https://github.com/apache/arrow/pull/56274.
 // Use the generated constants once they are available in Arrow Go.
 const (
-	xdbcBoolean flight.XdbcDataType = 16
-	xdbcArray   flight.XdbcDataType = 50
-	xdbcJSON    flight.XdbcDataType = 2016
-	xdbcMap     flight.XdbcDataType = -16384
-	xdbcUUID    flight.XdbcDataType = -11
+	xdbcBoolean  flight.XdbcDataType = 16
+	xdbcArray    flight.XdbcDataType = 50
+	xdbcDecFloat flight.XdbcDataType = 2015
+	xdbcJSON     flight.XdbcDataType = 2016
+	xdbcMap      flight.XdbcDataType = -16384
+	xdbcUUID     flight.XdbcDataType = -11
 )
 
 // setColumnTypeMetadata uses Snowflake's result type IDs for xdbc_data_type
@@ -637,6 +638,12 @@ func setColumnTypeMetadata(col *driverbase.ColumnInfo) {
 	switch driverbase.ValueOrZero(col.XdbcTypeName) {
 	case "NUMBER":
 		setType(0, flight.XdbcDataType_XDBC_DECIMAL) // FIXED
+	case "DECFLOAT":
+		// Snowflake Connector for Python 5.4 maps DECFLOAT to FIXED.
+		// DECFLOAT has 38 significant decimal digits and a variable scale.
+		setType(0, xdbcDecFloat)
+		col.XdbcColumnSize = new(int32(38))
+		col.XdbcNumPrecRadix = new(int16(10))
 	case "FLOAT", "DOUBLE":
 		setType(1, flight.XdbcDataType_XDBC_DOUBLE) // REAL
 		// Snowflake ODBC SQLColumns reports FLOAT precision in decimal digits.
