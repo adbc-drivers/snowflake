@@ -23,7 +23,7 @@ require (
 	github.com/apache/arrow-adbc/go/adbc v1.13.0
 	github.com/apache/arrow-go/v18 v18.9.0
 	github.com/google/uuid v1.6.0
-	github.com/snowflakedb/gosnowflake/v2 v2.4.0
+	github.com/snowflakedb/gosnowflake/v2 v2.4.1
 	github.com/stretchr/testify v1.12.1
 	github.com/youmark/pkcs8 v0.0.0-20240726163527-a2c0da244d78
 	go.opentelemetry.io/otel v1.48.0
