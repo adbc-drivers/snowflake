@@ -1499,6 +1499,158 @@ outer: // Check that each of the expected field names are in the result schema
 	suite.NoError(rdr.Err())
 }
 
+func (suite *SnowflakeTests) TestGetObjectsColumnMetadata() {
+	r := suite.Require()
+	ctx := suite.ctx
+	catalog, schema := suite.Quirks.Catalog(), suite.Quirks.DBSchema()
+	table := "ADBCXDBC"
+	type columnCase struct {
+		decl, typeName string
+		snowflakeType  int16
+		size           int32
+		sqlType        int16
+		digits, sub    int16
+		radix          int16
+		octets         int32
+	}
+	// Snowflake result type ID, column size, Flight SQL type, decimal digits,
+	// datetime subcode, precision radix and octet length. -1 denotes null.
+	cases := []columnCase{
+		{"INT IDENTITY NOT NULL", "NUMBER", 0, 38, 3, 0, -1, 10, -1},
+		{"NUMBER(18,4) DEFAULT 42", "NUMBER", 0, 18, 3, 4, -1, 10, -1},
+		{"DECIMAL(12,0)", "NUMBER", 0, 12, 3, 0, -1, 10, -1},
+		{"INT", "NUMBER", 0, 38, 3, 0, -1, 10, -1},
+		{"INT AS (c3 + 1)", "NUMBER", 0, 38, 3, 0, -1, 10, -1},
+		{"DECFLOAT", "DECFLOAT", 0, 38, 2015, -1, -1, 10, -1},
+		{"FLOAT", "FLOAT", 1, 15, 8, -1, -1, 10, -1},
+		{"VARCHAR(23) NOT NULL", "TEXT", 2, 23, 12, -1, -1, -1, 92},
+		{"CHAR(6)", "TEXT", 2, 6, 12, -1, -1, -1, 24},
+		{"BINARY(17)", "BINARY", 11, 17, -2, -1, -1, -1, 17},
+		{"BOOLEAN", "BOOLEAN", 13, 1, 16, -1, -1, -1, -1},
+		{"DATE", "DATE", 3, 10, 9, -1, 1, -1, -1},
+		{"TIME(3)", "TIME", 12, 12, 9, 3, 2, -1, -1},
+		{"TIME(0)", "TIME", 12, 8, 9, 0, 2, -1, -1},
+		{"TIMESTAMP_NTZ(0)", "TIMESTAMP_NTZ", 8, 19, 9, 0, 3, -1, -1},
+		{"TIMESTAMP_LTZ(4)", "TIMESTAMP_LTZ", 6, 24, 9, 4, 5, -1, -1},
+		{"TIMESTAMP_TZ(6)", "TIMESTAMP_TZ", 7, 26, 9, 6, 5, -1, -1},
+		{"TIMESTAMP_NTZ", "TIMESTAMP_NTZ", 8, 29, 9, 9, 3, -1, -1},
+		{"VARIANT", "VARIANT", 5, -1, 2016, -1, -1, -1, -1},
+		{"OBJECT", "OBJECT", 9, -1, -16384, -1, -1, -1, -1},
+		{"ARRAY", "ARRAY", 10, -1, 50, -1, -1, -1, -1},
+		{"GEOGRAPHY", "GEOGRAPHY", 14, -1, 12, -1, -1, -1, -1},
+		{"GEOMETRY", "GEOMETRY", 15, -1, 12, -1, -1, -1, -1},
+		{"VECTOR(FLOAT, 3)", "VECTOR", 16, 3, 50, -1, -1, -1, -1},
+	}
+
+	definitions := make([]string, len(cases))
+	for i, tc := range cases {
+		definitions[i] = fmt.Sprintf("c%d %s", i, tc.decl)
+	}
+	exec := func(query string) {
+		suite.T().Helper()
+		r.NoError(suite.stmt.SetSqlQuery(ctx, query))
+		_, err := suite.stmt.ExecuteUpdate(ctx)
+		r.NoError(err)
+	}
+	exec("CREATE TEMPORARY TABLE " + table + " (" + strings.Join(definitions, ", ") + ")")
+	defer exec("DROP TABLE " + table)
+
+	for _, mode := range []string{adbc.OptionValueDisabled, adbc.OptionValueEnabled} {
+		suite.Run("high_precision="+mode, func() {
+			r := suite.Require()
+			opts := suite.cnxn.(adbc.GetSetOptionsWithContext)
+			r.NoError(opts.SetOption(ctx, driver.OptionUseHighPrecision, mode))
+			reader, err := suite.cnxn.GetObjects(ctx, adbc.ObjectDepthAll, &catalog, &schema, &table, nil, nil)
+			r.NoError(err)
+			defer reader.Release()
+			r.True(reader.Next())
+			rec := reader.RecordBatch()
+			r.EqualValues(1, rec.NumRows())
+			schemas := rec.Column(1).(*array.List).ListValues().(*array.Struct)
+			r.Equal(1, schemas.Len())
+			tables := schemas.Field(1).(*array.List).ListValues().(*array.Struct)
+			r.Equal(1, tables.Len())
+			r.Equal(table, tables.Field(0).(*array.String).Value(0))
+			cols := tables.Field(2).(*array.List).ListValues().(*array.Struct)
+			r.Equal(len(cases), cols.Len())
+			field := func(name string) arrow.Array {
+				idx, ok := cols.DataType().(*arrow.StructType).FieldIdx(name)
+				r.True(ok, name)
+				return cols.Field(idx)
+			}
+			names := field("column_name").(*array.String)
+			byName := make(map[string]int, cols.Len())
+			for i := range cols.Len() {
+				r.False(names.IsNull(i))
+				r.NotContains(byName, names.Value(i))
+				byName[names.Value(i)] = i
+			}
+
+			positions := field("ordinal_position").(*array.Int32)
+			snowflakeTypes := field("xdbc_data_type").(*array.Int16)
+			sqlTypes := field("xdbc_sql_data_type").(*array.Int16)
+			typeNames := field("xdbc_type_name").(*array.String)
+			nullable := field("xdbc_nullable").(*array.Int16)
+			isNullable := field("xdbc_is_nullable").(*array.String)
+			defaults := field("xdbc_column_def").(*array.String)
+			auto := field("xdbc_is_autoincrement").(*array.Boolean)
+			generated := field("xdbc_is_generatedcolumn").(*array.Boolean)
+			for _, name := range []string{"ordinal_position", "xdbc_data_type", "xdbc_sql_data_type", "xdbc_type_name",
+				"xdbc_nullable", "xdbc_is_nullable", "xdbc_is_autoincrement", "xdbc_is_generatedcolumn"} {
+				r.Zero(field(name).NullN(), name)
+			}
+			for _, name := range []string{"remarks", "xdbc_scope_catalog", "xdbc_scope_schema", "xdbc_scope_table"} {
+				r.Equal(cols.Len(), field(name).NullN(), name)
+			}
+			checkInt16 := func(name string, i int, want int16) {
+				suite.T().Helper()
+				values := field(name).(*array.Int16)
+				r.Equal(want == -1, values.IsNull(i), "%s %s", names.Value(i), name)
+				if want != -1 {
+					r.Equal(want, values.Value(i), "%s %s", names.Value(i), name)
+				}
+			}
+			checkInt32 := func(name string, i int, want int32) {
+				suite.T().Helper()
+				values := field(name).(*array.Int32)
+				r.Equal(want == -1, values.IsNull(i), "%s %s", names.Value(i), name)
+				if want != -1 {
+					r.Equal(want, values.Value(i), "%s %s", names.Value(i), name)
+				}
+			}
+			for ordinal, tc := range cases {
+				name := fmt.Sprintf("C%d", ordinal)
+				i, ok := byName[name]
+				r.True(ok, "missing %s %s", name, tc.decl)
+				r.Equal(int32(ordinal+1), positions.Value(i), tc.decl)
+				r.Equal(tc.snowflakeType, snowflakeTypes.Value(i), tc.decl)
+				r.Equal(tc.sqlType, sqlTypes.Value(i), tc.decl)
+				r.Equal(tc.typeName, typeNames.Value(i), tc.decl)
+				checkInt32("xdbc_column_size", i, tc.size)
+				checkInt16("xdbc_decimal_digits", i, tc.digits)
+				checkInt16("xdbc_datetime_sub", i, tc.sub)
+				checkInt16("xdbc_num_prec_radix", i, tc.radix)
+				checkInt32("xdbc_char_octet_length", i, tc.octets)
+				r.Equal(ordinal == 0, auto.Value(i), tc.decl)
+				r.Equal(ordinal == 4, generated.Value(i), tc.decl)
+				if strings.Contains(tc.decl, "NOT NULL") {
+					r.Equal(int16(0), nullable.Value(i), tc.decl)
+					r.Equal("NO", isNullable.Value(i), tc.decl)
+				} else {
+					r.Equal(int16(1), nullable.Value(i), tc.decl)
+					r.Equal("YES", isNullable.Value(i), tc.decl)
+				}
+				r.Equal(ordinal != 1, defaults.IsNull(i), tc.decl)
+				if ordinal == 1 {
+					r.Equal("42", defaults.Value(i), tc.decl)
+				}
+			}
+			r.False(reader.Next())
+			r.NoError(reader.Err())
+		})
+	}
+}
+
 func (suite *SnowflakeTests) TestMetadataGetObjectsColumnsXdbc() {
 
 	suite.Require().NoError(suite.Quirks.DropTable(suite.cnxn, "bulk_ingest"))
@@ -1545,9 +1697,9 @@ func (suite *SnowflakeTests) TestMetadataGetObjectsColumnsXdbc() {
 			{Name: "BULK_INGEST_FK", Type: "FOREIGN KEY"},
 			{Name: "UNIQ_COL", Type: "UNIQUE"},
 		}
-		expectedXdbcDataType     = []string{"9", "13"}
+		expectedXdbcDataType     = []string{"0", "2"}
 		expectedXdbcTypeName     = []string{"NUMBER", "TEXT"}
-		expectedXdbcSqlDataType  = []string{"-5", "12"}
+		expectedXdbcSqlDataType  = []string{"3", "12"}
 		expectedXdbcNullable     = []string{"1", "1"}
 		expectedXdbcIsNullable   = []string{"YES", "YES"}
 		expectedXdbcScale        = []string{"0", "0"}
@@ -1616,6 +1768,7 @@ func (suite *SnowflakeTests) TestMetadataGetObjectsColumnsXdbc() {
 
 						comments = append(comments, tableColumns.Field(2).(*array.String).Value(int(colIdx)))
 
+						suite.False(tableColumns.Field(3).IsNull(int(colIdx)))
 						xdt := tableColumns.Field(3).(*array.Int16).Value(int(colIdx))
 						xdbcDataTypes = append(xdbcDataTypes, strconv.Itoa(int(xdt)))
 
@@ -1748,6 +1901,9 @@ func (suite *SnowflakeTests) TestMetadataGetObjectsColumnsBinaryXdbc() {
 
 							colSize := tableColumns.Field(5).(*array.Int32).Value(int(colIdx))
 							colSizes = append(colSizes, strconv.Itoa(int(colSize)))
+							suite.Equal(int16(11), array.ValueAsAny(tableColumns.Field(3), int(colIdx)))
+							suite.Equal(int16(-2), array.ValueAsAny(tableColumns.Field(10), int(colIdx)))
+							suite.Equal(colSize, array.ValueAsAny(tableColumns.Field(12), int(colIdx)))
 						}
 					}
 				}
@@ -3359,6 +3515,9 @@ func (suite *SnowflakeTests) TestGetObjectsVector() {
 					}
 
 					suite.Equal("VECTOR", typeName)
+					suite.Equal(int16(16), array.ValueAsAny(tableColumns.Field(3), int(l)))
+					suite.Equal(int32(3), array.ValueAsAny(tableColumns.Field(5), int(l)))
+					suite.Equal(int16(50), array.ValueAsAny(tableColumns.Field(10), int(l)))
 				}
 			}
 		}
