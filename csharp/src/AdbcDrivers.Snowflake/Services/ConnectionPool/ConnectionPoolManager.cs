@@ -571,9 +571,11 @@ internal class ConnectionPoolManager : IConnectionPoolManager
             if (connection.IsDisposed || !IsHeartbeatDue(connection, now))
                 continue;
 
-            Task inFlight = heartbeat(connection.AuthToken, connection.Config, token);
+            Task? inFlight = null;
             try
             {
+                // Inside the try, so a heartbeat that throws synchronously doesn't stop the rest either.
+                inFlight = heartbeat(connection.AuthToken, connection.Config, token);
                 await inFlight.WaitAsync(token).ConfigureAwait(false);
                 connection.RecordHeartbeat();
             }
@@ -582,6 +584,9 @@ internal class ConnectionPoolManager : IConnectionPoolManager
                 // Shutting down. Teardown is about to close this session and the shared HttpClient,
                 // so give the heartbeat a bounded chance to observe its token and finish first, and
                 // observe its outcome so a late failure isn't left unobserved.
+                if (inFlight == null)
+                    return;
+
                 try
                 {
                     await inFlight.WaitAsync(HeartbeatShutdownTimeout, timeProvider ?? TimeProvider.System).ConfigureAwait(false);

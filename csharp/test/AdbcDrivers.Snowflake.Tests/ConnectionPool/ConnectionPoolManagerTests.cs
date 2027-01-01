@@ -334,6 +334,26 @@ public class ConnectionPoolManagerTests
     }
 
     [Fact]
+    public async Task HeartbeatDueConnections_WhenOneHeartbeatThrowsSynchronously_ContinuesWithTheRest()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var failing = DueConnection(now);
+        var succeeding = DueConnection(now);
+
+        // The first heartbeat throws before it returns a task, rather than returning a faulted one.
+        await ConnectionPoolManager.HeartbeatDueConnectionsAsync(
+            [failing, succeeding],
+            (token, _, _) => ReferenceEquals(token, failing.AuthToken)
+                ? throw new InvalidOperationException("synchronous failure")
+                : Task.CompletedTask,
+            now,
+            CancellationToken.None);
+
+        Assert.Equal(0, failing.RecordHeartbeatCount);
+        Assert.Equal(1, succeeding.RecordHeartbeatCount);
+    }
+
+    [Fact]
     public async Task AcquireConnection_WhenPoolExhausted_TimesOutWithAdbcException()
     {
         var authService = Substitute.For<IAuthenticationService>();
