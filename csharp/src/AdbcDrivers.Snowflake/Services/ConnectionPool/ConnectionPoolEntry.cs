@@ -14,7 +14,7 @@
 * limitations under the License.
 */
 
-using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Threading;
 using AdbcDrivers.Snowflake.Configuration;
 
@@ -23,6 +23,10 @@ namespace AdbcDrivers.Snowflake.Services.ConnectionPool;
 /// <summary>
 /// Represents a single connection pool for a specific configuration.
 /// </summary>
+/// <remarks>
+/// The collections are not thread-safe: <see cref="ConnectionPoolManager"/> accesses them only under
+/// its lifecycle lock.
+/// </remarks>
 internal class ConnectionPoolEntry(ConnectionConfig config)
 {
     /// <summary>
@@ -33,12 +37,12 @@ internal class ConnectionPoolEntry(ConnectionConfig config)
     /// <summary>
     /// Gets the dictionary of active connections currently in use.
     /// </summary>
-    internal ConcurrentDictionary<string, IPooledConnection> ActiveConnections { get; } = new();
+    internal Dictionary<string, IPooledConnection> ActiveConnections { get; } = new();
 
     /// <summary>
     /// Gets the stack of idle connections available for reuse.
     /// </summary>
-    internal ConcurrentStack<IPooledConnection> IdleConnections { get; } = new();
+    internal Stack<IPooledConnection> IdleConnections { get; } = new();
 
     /// <summary>
     /// Gets the semaphore that enforces the maximum pool size.
