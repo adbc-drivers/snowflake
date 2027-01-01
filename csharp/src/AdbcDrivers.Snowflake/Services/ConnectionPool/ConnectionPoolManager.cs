@@ -15,7 +15,6 @@
 */
 
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Security.Cryptography;
@@ -40,7 +39,10 @@ internal class ConnectionPoolManager : IConnectionPoolManager
     private readonly ISessionLifecycle? _sessionLifecycle;
     private readonly TimeProvider _timeProvider;
     private readonly ILogger<ConnectionPoolManager> _logger;
-    private readonly ConcurrentDictionary<string, ConnectionPoolEntry> _pools;
+    private readonly Dictionary<string, ConnectionPoolEntry> _pools; // guarded by _lifecycleLock
+    // Closes of stale connections that an acquire discarded but didn't wait for; teardown does.
+    // Guarded by _lifecycleLock.
+    private readonly HashSet<Task> _staleCloses = [];
     // Cancelled when disposal begins. Stops the background maintenance loop (idle eviction +
     // keep-alive heartbeats) and wakes acquires waiting for capacity. Deliberately never disposed:
     // a waiter may still be linking to its token as disposal runs, and a CTS without a timer holds
@@ -51,7 +53,8 @@ internal class ConnectionPoolManager : IConnectionPoolManager
     // Serializes every change to which connections the pool holds (seating a new connection, taking
     // an idle one, returning one to idle, the maintenance sweep) with teardown's one-time detach, so
     // a connection is always either in the snapshot teardown disposes or refused and disposed by the
-    // caller. Held only for in-memory bookkeeping: no I/O and no connection disposal under it.
+    // caller. Guards _pools and the collections in its entries, which are not thread-safe. Held only
+    // for in-memory bookkeeping: no I/O and no connection disposal under it.
     private readonly object _lifecycleLock = new();
     private int _disposed; // 0 = live, 1 = disposal started; written under _lifecycleLock
 
@@ -88,7 +91,7 @@ internal class ConnectionPoolManager : IConnectionPoolManager
         _sessionLifecycle = sessionLifecycle;
         _timeProvider = timeProvider ?? TimeProvider.System;
         _logger = logger ?? NullLogger<ConnectionPoolManager>.Instance;
-        _pools = new ConcurrentDictionary<string, ConnectionPoolEntry>();
+        _pools = new Dictionary<string, ConnectionPoolEntry>();
     }
 
     /// <inheritdoc/>
@@ -99,13 +102,17 @@ internal class ConnectionPoolManager : IConnectionPoolManager
         ArgumentNullException.ThrowIfNull(config);
 
         var poolKey = GeneratePoolKey(config);
-        ConnectionPoolEntry poolEntry;
+        ConnectionPoolEntry? poolEntry;
 
         // Atomic with teardown, so an acquire can't add an entry to a pool that was just cleared.
         lock (_lifecycleLock)
         {
             ObjectDisposedException.ThrowIf(IsDisposed, this);
-            poolEntry = _pools.GetOrAdd(poolKey, static (_, cfg) => new ConnectionPoolEntry(cfg), config);
+            if (!_pools.TryGetValue(poolKey, out poolEntry))
+            {
+                poolEntry = new ConnectionPoolEntry(config);
+                _pools.Add(poolKey, poolEntry);
+            }
         }
 
         EnsureCleanupStarted();
@@ -188,7 +195,8 @@ internal class ConnectionPoolManager : IConnectionPoolManager
     /// <summary>
     /// Seats the caller — who must already hold a capacity permit — on a valid idle connection if
     /// one exists. Idle connections hold no permit, so the stale ones discarded along the way
-    /// involve no permit accounting.
+    /// involve no permit accounting; their sessions are closed in the background, so the caller
+    /// never waits for them.
     /// </summary>
     private bool TryAcquireIdleConnection(ConnectionPoolEntry poolEntry, out IPooledConnection? idleConnection)
     {
@@ -214,18 +222,54 @@ internal class ConnectionPoolManager : IConnectionPoolManager
 
                 (stale ??= []).Add(connection);
             }
-        }
 
-        // Dispose after the drain rather than inside it: Dispose best-effort closes the server-side
-        // session, a bounded network wait, and doing that mid-drain would hold up this acquire for
-        // up to 5s per stale connection.
-        if (stale != null)
-        {
-            foreach (var connection in stale)
-                connection.Dispose();
+            // Still under the lock, so teardown either sees these closes or hasn't begun.
+            if (stale != null)
+                CloseInBackground(stale);
         }
 
         return idleConnection != null;
+    }
+
+    /// <summary>
+    /// Closes discarded connections concurrently without making the caller wait: each close is a
+    /// network wait of up to <see cref="PooledConnection.SessionCloseTimeout"/>. The work is tracked
+    /// so that teardown can wait for it before the shared HttpClient goes away. The caller must hold
+    /// <see cref="_lifecycleLock"/>; Task.Run keeps the closes themselves from running under it.
+    /// </summary>
+    private void CloseInBackground(List<IPooledConnection> connections)
+    {
+        Task close = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.WhenAll(connections.Select(c => c.DisposeAsync().AsTask())).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Closing stale pooled connections failed.");
+            }
+        });
+
+        _staleCloses.Add(close);
+        close.ContinueWith(
+            completed =>
+            {
+                lock (_lifecycleLock)
+                    _staleCloses.Remove(completed);
+            },
+            CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+    }
+
+    /// <summary>
+    /// Completes when every background close has finished. Called once disposal has begun, after
+    /// which no acquire can add another. Never faults, and is bounded by
+    /// <see cref="PooledConnection.SessionCloseTimeout"/>.
+    /// </summary>
+    private Task WaitForStaleClosesAsync()
+    {
+        lock (_lifecycleLock)
+            return Task.WhenAll(_staleCloses);
     }
 
     public void ReleaseConnection(IPooledConnection connection)
@@ -274,7 +318,7 @@ internal class ConnectionPoolManager : IConnectionPoolManager
 
             // The permit travels with the active connection; a connection that isn't active (double
             // release, or already discarded) has no permit to return.
-            if (!entry.ActiveConnections.TryRemove(connection.ConnectionId, out _))
+            if (!entry.ActiveConnections.Remove(connection.ConnectionId))
                 return null;
 
             poolEntry = entry;
@@ -306,6 +350,8 @@ internal class ConnectionPoolManager : IConnectionPoolManager
 
         foreach (var connection in CompleteDispose())
             connection.Dispose();
+
+        WaitForStaleClosesAsync().GetAwaiter().GetResult();
     }
 
     /// <summary>
@@ -323,6 +369,7 @@ internal class ConnectionPoolManager : IConnectionPoolManager
         }
 
         await Task.WhenAll(CompleteDispose().Select(c => c.DisposeAsync().AsTask())).ConfigureAwait(false);
+        await WaitForStaleClosesAsync().ConfigureAwait(false);
     }
 
     private bool IsDisposed => Volatile.Read(ref _disposed) != 0;
@@ -487,11 +534,14 @@ internal class ConnectionPoolManager : IConnectionPoolManager
         if (_sessionLifecycle == null)
             return Task.CompletedTask;
 
-        // ConcurrentStack.ToArray is a lock-free snapshot; a connection acquired between here and the
+        // Snapshot under the lock, heartbeat outside it; a connection acquired between here and the
         // heartbeat will have a fresh LastUsedAt and so won't be due.
         var idle = new List<IPooledConnection>();
-        foreach (var poolEntry in _pools.Values)
-            idle.AddRange(poolEntry.IdleConnections.ToArray());
+        lock (_lifecycleLock)
+        {
+            foreach (var poolEntry in _pools.Values)
+                idle.AddRange(poolEntry.IdleConnections);
+        }
 
         return HeartbeatDueConnectionsAsync(idle, _sessionLifecycle.HeartbeatAsync, _timeProvider.GetUtcNow(), token, _logger, _timeProvider);
     }

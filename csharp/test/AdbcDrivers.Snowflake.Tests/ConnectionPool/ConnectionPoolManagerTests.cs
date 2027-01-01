@@ -774,6 +774,71 @@ public class ConnectionPoolManagerTests
         await sessions.Received(2).CloseAsync(Arg.Any<AuthenticationToken>(), Arg.Any<ConnectionConfig>(), Arg.Any<CancellationToken>());
     }
 
+    /// <summary>
+    /// A pool with one valid idle connection beneath two stale ones, whose session closes complete
+    /// only via <paramref name="closeGate"/>.
+    /// </summary>
+    private static async Task<(ConnectionPoolManager Pool, IPooledConnection Valid, IPooledConnection[] Stale)>
+        PoolWithStaleIdleConnections(ISessionLifecycle sessions, TaskCompletionSource closeGate)
+    {
+        sessions.CloseAsync(default!, default!, default).ReturnsForAnyArgs(closeGate.Task);
+        // The fake clock never advances, so SessionCloseTimeout can't end a close by itself.
+        var pool = new ConnectionPoolManager(
+            SubstituteAuthService(), sessions, new FakeTimeProvider(DateTimeOffset.UtcNow));
+        var valid = await pool.AcquireConnectionAsync(SimpleConfig());
+        IPooledConnection[] stale =
+            [await pool.AcquireConnectionAsync(SimpleConfig()), await pool.AcquireConnectionAsync(SimpleConfig())];
+
+        // Idle is last-in first-out, so the next acquire meets the stale ones first.
+        pool.ReleaseConnection(valid);
+        foreach (var connection in stale)
+        {
+            pool.ReleaseConnection(connection);
+            connection.IsFaulted = true;
+        }
+
+        return (pool, valid, stale);
+    }
+
+    [Fact]
+    public async Task AcquireConnectionAsync_StaleIdleConnections_DoNotDelayTheValidOne()
+    {
+        var closeGate = new TaskCompletionSource();
+        var (pool, valid, stale) = await PoolWithStaleIdleConnections(Substitute.For<ISessionLifecycle>(), closeGate);
+
+        // Task.Run, so that an acquire that blocks its thread fails the test rather than hanging it.
+        var acquired = await Task.Run(() => pool.AcquireConnectionAsync(SimpleConfig())).WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(valid.ConnectionId, acquired.ConnectionId);
+        closeGate.SetResult();
+        await pool.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.All(stale, c => Assert.True(c.IsDisposed));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Dispose_WaitsForStaleConnectionsStillClosing(bool async)
+    {
+        var closeGate = new TaskCompletionSource();
+        var sessions = Substitute.For<ISessionLifecycle>();
+        var (pool, valid, _) = await PoolWithStaleIdleConnections(sessions, closeGate);
+        // The valid connection closes at once, so only the stale closes can hold up teardown.
+        sessions.CloseAsync(valid.AuthToken, Arg.Any<ConnectionConfig>(), Arg.Any<CancellationToken>())
+            .Returns(Task.CompletedTask);
+        await Task.Run(() => pool.AcquireConnectionAsync(SimpleConfig())).WaitAsync(TimeSpan.FromSeconds(5));
+
+        Task dispose = async ? pool.DisposeAsync().AsTask() : Task.Run(pool.Dispose);
+        await Task.Delay(200);
+
+        // The caller disposes the shared HttpClient next, which would abort the closes.
+        Assert.False(dispose.IsCompleted);
+
+        closeGate.SetResult();
+        await dispose.WaitAsync(TimeSpan.FromSeconds(5));
+        await sessions.ReceivedWithAnyArgs(3).CloseAsync(default!, default!, default);
+    }
+
     // ---- GeneratePoolKey ----
 
     private static ConnectionConfig BasicConfig() => new()
